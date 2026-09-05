@@ -290,7 +290,8 @@ async def patient_query(
         # OPTIMIZATION: Run classification and narration in parallel
         import asyncio
 
-        async def classify_task():
+        def classify_sync():
+            # Blocking: opens a Snowflake connection and calls Gemini
             with SnowflakeClient() as client:
                 return classify_intent_and_media(transcription, topic, client)
 
@@ -304,9 +305,11 @@ async def patient_query(
                 patient_id
             )
 
-        # Execute in parallel
+        # Execute in parallel. Both branches have to be offloaded to threads -
+        # a coroutine whose body is fully synchronous never yields, so it would
+        # block the event loop and the two calls would run back to back.
         (display_mode, media_info), narration_text = await asyncio.gather(
-            classify_task(),
+            asyncio.to_thread(classify_sync),
             narration_task()
         )
 
