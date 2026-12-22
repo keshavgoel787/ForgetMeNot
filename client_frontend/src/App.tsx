@@ -51,10 +51,28 @@ const ImagePlaygroundUI = () => {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const [loadingTextIndex, setLoadingTextIndex] = useState(0);
+  const [preloadedMedia, setPreloadedMedia] = useState<Set<string>>(new Set());
 
   const memories: Memory[] = [
     avery1, avery2, avery3, college1, college2, disney1, ski1, football1, tyler1
   ] as Memory[];
+
+  // Preload media function
+  const preloadMedia = (urls: string[]) => {
+    urls.forEach(url => {
+      if (!preloadedMedia.has(url)) {
+        if (url.endsWith('.mp4')) {
+          const video = document.createElement('video');
+          video.preload = 'auto';
+          video.src = url;
+        } else {
+          const img = new Image();
+          img.src = url;
+        }
+        setPreloadedMedia(prev => new Set([...prev, url]));
+      }
+    });
+  };
 
   const loadingTexts = [
     'loading...',
@@ -514,15 +532,16 @@ const ImagePlaygroundUI = () => {
   const playAudioFromUrl = async (audioUrl: string) => {
     try {
       console.log('🎵 Playing audio from URL:', audioUrl);
-      
+
       // Stop current audio if playing
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
       }
-      
+
       const audio = new Audio(audioUrl);
       audio.volume = 1.0;
+      audio.preload = 'auto'; // Preload audio for faster playback
       audioRef.current = audio;
       
       audio.onloadeddata = () => {
@@ -718,63 +737,92 @@ const ImagePlaygroundUI = () => {
   const handleTopicClick = async (topic: string) => {
     // Don't process if already processing this topic
     if (selectedTopic === topic) return;
-    
+
     // Fade out current content if any
     if (selectedTopic) {
       setShowContent(false);
     }
-    
+
     // Stop all audio and reset states
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current = null;
     }
-    
+
     if (backgroundMusicRef.current) {
       backgroundMusicRef.current.pause();
       URL.revokeObjectURL(backgroundMusicRef.current.src);
       backgroundMusicRef.current = null;
     }
-    
+
     setSelectedTopic(topic);
     setCurrentMemoryIndex(0);
     setIsAudioReady(false);
     setIsListening(false);
     setIsPlaying(false);
     setIsRecording(false);
-    
+
     // Stop any ongoing recording
     if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
       mediaRecorderRef.current.stop();
     }
-    
+
     if (recognitionRef.current) {
       recognitionRef.current.stop();
     }
-    
+
     // Request microphone permission when topic is selected
     if (!hasRecordingPermission) {
       await requestMicrophonePermission();
     }
-    
+
     // Generate background music for this topic
     generateAndPlayBackgroundMusic(topic);
-    
-    // Fetch from API first (works for all topics including Avery/Tyler)
+
+    // Special handling for Avery - use intro endpoint
+    if (topic === 'avery') {
+      try {
+        console.log('🎬 Calling Avery intro endpoint');
+        const response = await fetch('http://localhost:8000/agent/talk/avery/intro');
+
+        if (response.ok) {
+          const data = await response.json();
+          console.log('✅ Avery intro data:', data);
+
+          // Wait for start screen to fade out
+          setTimeout(() => {
+            setIsTransitioning(true);
+            setPetalsExplode(false);
+
+            // Show video with Avery's voice narration
+            setDisplayMode('video');
+            setCurrentMedia([data.video_url]);
+
+            // Play Avery's voice from the audio URL
+            playAudioFromUrl(data.audio_url);
+          }, 1000);
+          return;
+        }
+      } catch (error) {
+        console.error('❌ Avery intro failed:', error);
+      }
+    }
+
+    // Fetch from API first (works for all topics including Tyler)
     console.log('🔵 Calling fetchExperienceByTopic for:', topic);
     const apiMemoryData = await fetchExperienceByTopic(topic);
     console.log('🔵 API Memory Data received:', apiMemoryData);
-    
+
     if (apiMemoryData) {
       console.log('✅ Using API data for topic:', topic);
       setApiMemory(apiMemoryData);
       setUseApiMemory(true);
-      
+
       // Wait for start screen to fade out (1 second), then show flower
       setTimeout(() => {
         setIsTransitioning(true);
         setPetalsExplode(false);
-        
+
         // Load content from API
         setDisplayMode(apiMemoryData.displayMode);
         setCurrentMedia(apiMemoryData.media);
@@ -788,14 +836,14 @@ const ImagePlaygroundUI = () => {
       if (topicMemories.length > 0) {
         const memory = topicMemories[0];
         if (!memory) return;
-        
+
         console.log('📁 Using mock data:', memory.id);
-        
+
         // Wait for start screen to fade out (1 second), then show flower
         setTimeout(() => {
           setIsTransitioning(true);
           setPetalsExplode(false);
-          
+
           // Load content after flower appears
           setDisplayMode(memory.displayMode);
           setCurrentMedia(memory.media);
@@ -952,7 +1000,7 @@ const ImagePlaygroundUI = () => {
 
       {/* Person Avatar - Conversational View */}
       <AnimatePresence>
-        {showContent && !isTransitioning && selectedTopic && (selectedTopic === 'avery' || selectedTopic === 'tyler') && (
+        {showContent && !isTransitioning && selectedTopic && (selectedTopic === 'avery' || selectedTopic === 'tyler') && displayMode !== 'video' && (
           <motion.div
             initial={{ opacity: 0, scale: 0.9 }}
             animate={{ opacity: 1, scale: 1 }}
@@ -1026,7 +1074,7 @@ const ImagePlaygroundUI = () => {
 
       <div style={{ position: 'relative', zIndex: 10, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
         <AnimatePresence mode="wait">
-          {showContent && selectedTopic !== 'avery' && selectedTopic !== 'tyler' && (
+          {showContent && (displayMode === 'video' || (selectedTopic !== 'avery' && selectedTopic !== 'tyler')) && (
             <motion.div
               key={`content-${currentMemoryIndex}`}
               initial={{ opacity: 0, scale: 0.98 }}
