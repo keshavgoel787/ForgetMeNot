@@ -17,6 +17,13 @@ import os
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'scripts'))
 
 from scripts.lib.gemini_client import generate_text
+from api.cache_manager import cache_manager
+
+# Intent classification is low-temperature and depends only on (transcription, topic),
+# so identical requests can reuse a prior result. Narration is deliberately not cached:
+# it runs at high temperature and is told not to repeat itself.
+INTENT_MODEL = "gemini-2.5-flash"
+INTENT_TEMPERATURE = 0.3
 from scripts.lib.snowflake_client import SnowflakeClient
 
 
@@ -132,16 +139,21 @@ Analyze this request across multiple dimensions to understand what the patient t
 
 **RESPOND NOW WITH ONLY THE JSON:**"""
 
+    import json
+
+    cache_key = f"intent:{INTENT_MODEL}:{prompt}"
+    cached = cache_manager.get_llm_response(cache_key, temperature=INTENT_TEMPERATURE)
+    if cached is not None:
+        return json.loads(cached)
+
     try:
         response = generate_text(
             prompt,
-            model_name="gemini-2.5-flash",
-            temperature=0.3,
+            model_name=INTENT_MODEL,
+            temperature=INTENT_TEMPERATURE,
             max_tokens=200
         )
 
-        # Parse JSON response
-        import json
         # Extract JSON from response (handle markdown code blocks)
         if "```json" in response:
             response = response.split("```json")[1].split("```")[0].strip()
@@ -149,6 +161,8 @@ Analyze this request across multiple dimensions to understand what the patient t
             response = response.split("```")[1].split("```")[0].strip()
 
         intent_data = json.loads(response)
+        # Cache only responses that parsed, never the fallback below.
+        cache_manager.set_llm_response(cache_key, response, temperature=INTENT_TEMPERATURE)
         return intent_data
 
     except Exception as e:

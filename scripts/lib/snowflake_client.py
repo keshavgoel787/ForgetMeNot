@@ -1,8 +1,96 @@
 """Snowflake database client for memory vault operations."""
 
+import os
+import threading
+import time
+
 import snowflake.connector
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from .config import Config
+
+# Idle connections kept warm per config. Bursts may open more; extras are closed on release.
+POOL_MAX_IDLE = int(os.getenv("SNOWFLAKE_POOL_MAX_IDLE", "4"))
+# Recycle well before Snowflake's 4h idle session timeout.
+IDLE_TIMEOUT_SECONDS = 15 * 60
+MAX_CONNECTION_AGE_SECONDS = 60 * 60
+
+
+class _ConnectionPool:
+    """Thread-safe pool that lends each borrower a connection for its exclusive use."""
+
+    def __init__(self, config):
+        self._config = config
+        self._idle = []  # (conn, created_at, last_used)
+        self._created = {}  # id(conn) -> created_at
+        self._lock = threading.Lock()
+
+    def acquire(self):
+        now = time.monotonic()
+        stale = []
+        conn = None
+        with self._lock:
+            while self._idle:
+                candidate, created, last_used = self._idle.pop()
+                if (now - last_used < IDLE_TIMEOUT_SECONDS
+                        and now - created < MAX_CONNECTION_AGE_SECONDS
+                        and not candidate.is_closed()):
+                    conn = candidate
+                    break
+                stale.append(candidate)
+        for old in stale:
+            self._discard(old)
+        if conn is None:
+            conn = snowflake.connector.connect(**self._config)
+            with self._lock:
+                self._created[id(conn)] = now
+            print("✅ Connected to Snowflake")
+        return conn
+
+    def release(self, conn, healthy=True):
+        if not healthy or conn.is_closed():
+            self._discard(conn)
+            return
+        with self._lock:
+            if len(self._idle) < POOL_MAX_IDLE:
+                created = self._created.get(id(conn), time.monotonic())
+                self._idle.append((conn, created, time.monotonic()))
+                return
+        self._discard(conn)
+
+    def _discard(self, conn):
+        with self._lock:
+            self._created.pop(id(conn), None)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close_all(self):
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for conn, _, _ in idle:
+            self._discard(conn)
+
+
+_pools = {}
+_pools_lock = threading.Lock()
+
+
+def _pool_for(config):
+    key = tuple(sorted((k, str(v)) for k, v in config.items()))
+    with _pools_lock:
+        if key not in _pools:
+            _pools[key] = _ConnectionPool(config)
+        return _pools[key]
+
+
+def reset_pools():
+    """Close every idle pooled connection (used by tests and shutdown)."""
+    with _pools_lock:
+        pools = list(_pools.values())
+        _pools.clear()
+    for pool in pools:
+        pool.close_all()
 
 
 class SnowflakeClient:
@@ -19,9 +107,10 @@ class SnowflakeClient:
         self.config = config or Config.SNOWFLAKE_CONFIG
         self.conn = None
         self.cursor = None
+        self._pool = None
 
     def connect(self):
-        """Establish connection to Snowflake."""
+        """Open a dedicated (unpooled) connection; release it with close()."""
         self.conn = snowflake.connector.connect(**self.config)
         self.cursor = self.conn.cursor()
         print("✅ Connected to Snowflake")
@@ -105,17 +194,30 @@ class SnowflakeClient:
         if self.conn:
             self.conn.commit()
 
-    def close(self):
-        """Close database connection and cursor."""
+    def close(self, healthy=True):
+        """Close the cursor; return a pooled connection or close a dedicated one."""
         if self.cursor:
-            self.cursor.close()
+            try:
+                self.cursor.close()
+            except Exception:
+                pass
+            self.cursor = None
         if self.conn:
-            self.conn.close()
+            if self._pool is not None:
+                self._pool.release(self.conn, healthy=healthy)
+            else:
+                self.conn.close()
+            self.conn = None
+            self._pool = None
 
     def __enter__(self):
-        """Context manager entry."""
-        return self.connect()
+        """Borrow a pooled connection for the duration of the with-block."""
+        self._pool = _pool_for(self.config)
+        self.conn = self._pool.acquire()
+        self.cursor = self.conn.cursor()
+        return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context manager exit."""
-        self.close()
+        """Return the connection; drop it if Snowflake itself raised (e.g. expired session)."""
+        healthy = not isinstance(exc_val, snowflake.connector.errors.Error)
+        self.close(healthy=healthy)
