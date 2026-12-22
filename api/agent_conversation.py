@@ -101,10 +101,9 @@ async def generate_agent_speech(text: str, voice_name: str) -> str:
     # Use environment variable for TTS URL, default to deployed API
     tts_url = os.getenv("TTS_API_URL", "https://forgetmenot-eq7i.onrender.com/text-to-speech")
 
-    # Optimize with HTTP/2 and connection pooling
+    # Longer read timeout for TTS generation; tighter connect timeout
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(60.0, connect=10.0),
-        http2=True,
         limits=httpx.Limits(max_keepalive_connections=5, max_connections=10)
     ) as client:
         response = await client.post(
