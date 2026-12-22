@@ -12,6 +12,9 @@ import sys
 import os
 import httpx
 import json
+import random
+from functools import lru_cache
+import asyncio
 
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'scripts'))
 
@@ -42,8 +45,9 @@ class AgentResponse(BaseModel):
     personality_note: str
 
 
+@lru_cache(maxsize=10)
 def get_agent_profile(agent_name: str = "Avery") -> AgentProfile:
-    """Fetch agent profile from Snowflake"""
+    """Fetch agent profile from Snowflake (cached)"""
 
     with SnowflakeClient() as client:
         query = """
@@ -92,12 +96,16 @@ def detect_agent_from_text(text: str) -> str:
 
 
 async def generate_agent_speech(text: str, voice_name: str) -> str:
-    """Call TTS API to generate speech and upload to GCS"""
+    """Call TTS API to generate speech and upload to GCS (optimized)"""
 
     # Use environment variable for TTS URL, default to deployed API
     tts_url = os.getenv("TTS_API_URL", "https://forgetmenot-eq7i.onrender.com/text-to-speech")
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    # Longer read timeout for TTS generation; tighter connect timeout
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0, connect=10.0),
+        limits=httpx.Limits(max_keepalive_connections=5, max_connections=10)
+    ) as client:
         response = await client.post(
             tts_url,
             json={"text": text, "name": voice_name}
@@ -333,3 +341,56 @@ async def get_agent_info(agent_name: str = "Avery"):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/talk/avery/intro")
+async def avery_intro():
+    """
+    **Avery Introduction** - Click Avery's portrait to see her intro
+
+    Returns a random clip from Avery's personal videos with her voice narration.
+
+    Example: `GET /agent/talk/avery/intro`
+    """
+
+    # Hardcoded Avery clips from GCS
+    avery_clips = [
+        {
+            "url": "https://storage.googleapis.com/forgetmenot-videos/avery/gettingreadyforschool.mp4",
+            "context": "getting ready for school in the morning"
+        },
+        {
+            "url": "https://storage.googleapis.com/forgetmenot-videos/avery/headingtomorningclass%20(1).mp4",
+            "context": "heading to morning class"
+        },
+        {
+            "url": "https://storage.googleapis.com/forgetmenot-videos/avery/housetourwithfriends.mp4",
+            "context": "giving a house tour with friends"
+        }
+    ]
+
+    # Randomly select a clip
+    selected_clip = random.choice(avery_clips)
+
+    # Get Avery's profile
+    agent = get_agent_profile("Avery")
+
+    # Generate intro narration based on the clip
+    intro_prompts = [
+        f"Hi! This is me {selected_clip['context']}. Let me tell you about this moment...",
+        f"Hey there! I wanted to share this memory of me {selected_clip['context']}.",
+        f"Oh, this is one of my favorite moments - me {selected_clip['context']}!"
+    ]
+
+    intro_text = random.choice(intro_prompts)
+
+    # Generate speech with Avery's voice
+    audio_url = await generate_agent_speech(intro_text, agent.voice_name)
+
+    return {
+        "agent_name": "Avery",
+        "text": intro_text,
+        "video_url": selected_clip["url"],
+        "audio_url": audio_url,
+        "display_mode": "video"
+    }
