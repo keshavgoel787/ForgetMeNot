@@ -1,357 +1,95 @@
-# Performance Optimization Guide
+# Performance Notes
 
-Speed improvements for ReMind API - **2-3x faster** responses.
+What the `/patient-fast/` endpoints do differently from `/patient/`, and what has
+and hasn't been measured.
 
----
-
-## Quick Start: Use Optimized Endpoints
-
-### Before (Slow):
-```bash
-POST /patient/query-test
-# ⏱️ ~3-5 seconds
-```
-
-### After (Fast):
-```bash
-POST /patient-fast/query-test
-# ⚡ ~1-2 seconds (2-3x faster!)
-```
+> **No end-to-end speedup has been measured yet.** Earlier versions of this file
+> claimed "2-3x" or "3-5x faster" responses. Those figures came from single manual runs,
+> and part of the overlap they credited didn't happen because of an event-loop bug
+> (fixed, see below). Treat any speedup as unverified until it has been load-tested
+> (see "How to measure").
 
 ---
 
-## Optimizations Implemented
+## What is implemented
 
-### 1. **Memory Caching** (30-min TTL)
+### 1. Memory cache (30-min TTL)
+`api/cache_manager.py`. `/patient-fast/*` caches Snowflake memory results per
+`(topic, patient_id)`, so repeat requests for a topic skip the vector search.
+The cache is in-process: each server worker has its own copy, and it is lost on restart.
 
-**Problem:** Every request queries Snowflake (slow)
+### 2. Intent-classification cache
+`api/intent_classifier.py`. The Gemini intent classifier (temperature 0.3) caches
+its parsed JSON result, keyed on the full prompt (transcription + topic). A request
+hits the cache only when the transcription matches exactly, so expect hits from retries
+and repeated phrasings, not from ordinary speech. Unparseable responses are never cached.
 
-**Solution:** Cache memories in-memory
+Narration and agent replies are **intentionally not cached**. They run at temperature
+0.9 and are told not to repeat earlier responses, so a cache would defeat their design.
 
-```python
-# First request: Fetches from Snowflake
-GET /patient-fast/query-test?topic=disney
-# ⏱️ 2 seconds (includes Snowflake query)
+### 3. Overlapping blocking work
+The Snowflake connector and the Gemini SDK are synchronous. The fast endpoints run
+them in worker threads (`asyncio.to_thread` / `run_in_executor`) and await the threads
+together:
 
-# Second request: Returns from cache
-GET /patient-fast/query-test?topic=disney
-# ⚡ 0.5 seconds (no Snowflake query!)
-```
+- `/patient-fast/query-test`: intent classification ‖ narration
+- `/patient-fast/query`: transcription ‖ memory fetch
 
-**Cache Stats:**
-```bash
-GET /patient-fast/cache/stats
+This keeps the event loop free for other requests and lets the two calls overlap.
+In an isolated repro with two 1s blocking calls, the paired step dropped from
+2.01s to 1.01s once the classifier was actually offloaded. Before that fix, it was an
+`async def` that never awaited, so `gather` ran the two calls one after the other.
 
-Response:
-{
-  "memory_cache": {
-    "total": 5,
-    "active": 5,
-    "expired": 0
-  },
-  "llm_cache": {
-    "total": 3,
-    "active": 3,
-    "expired": 0
-  },
-  "ttl_minutes": 30
-}
-```
+### 4. Snowflake connection pool
+`scripts/lib/snowflake_client.py`. `with SnowflakeClient() as client:` borrows a
+connection from a small per-config pool and returns it at the end of the block.
+Before this, every block opened a new connection, and `/patient/query` opened two
+per request.
 
-**Clear Cache:**
-```bash
-# Clear all
-POST /patient-fast/cache/clear
-
-# Clear specific
-POST /patient-fast/cache/clear?cache_type=memories
-POST /patient-fast/cache/clear?cache_type=llm
-```
+- Each borrower gets exclusive use of a connection, so cursors and sessions are never shared.
+- Up to `SNOWFLAKE_POOL_MAX_IDLE` (default 4) idle connections are kept. Bursts open
+  extra connections, which are closed on release.
+- Idle connections are recycled after 15 min and any connection after 1 h,
+  well inside Snowflake's 4 h idle-session timeout.
+- A connection is discarded if a Snowflake error was raised inside the block.
+- `client.connect()` / `client.close()` still give a dedicated, unpooled connection
+  (used by the batch scripts).
 
 ---
 
-### 2. **Parallel Execution**
-
-**Before:**
-```python
-# Sequential (slow)
-transcription = transcribe(audio)      # 1.5s
-memories = fetch_memories(topic)       # 1.0s
-classification = classify(transcription) # 0.5s
-# Total: 3.0s
-```
-
-**After:**
-```python
-# Parallel (fast)
-transcription, memories = await asyncio.gather(
-    transcribe(audio),      # }
-    fetch_memories(topic)   # } Run simultaneously
-)                            # Total: 1.5s (50% faster!)
-```
-
----
-
-### 3. **Async Operations**
-
-All I/O operations run asynchronously:
-- ✅ Audio transcription
-- ✅ Snowflake queries
-- ✅ LLM calls
-- ✅ File operations
-
----
-
-### 4. **Connection Pooling**
-
-Reuses Snowflake connections instead of creating new ones each time.
-
----
-
-### 5. **Optimized Queries**
-
-**Before:**
-```sql
-SELECT * FROM MEMORY_VAULT
-WHERE event_name LIKE '%disney%'
-ORDER BY VECTOR_COSINE_SIMILARITY(embedding, query)
-LIMIT 50
-```
-
-**After:**
-```sql
--- Cached result, no query needed!
--- OR uses indexed queries when cache misses
-```
-
----
-
-## Performance Benchmarks
-
-### Standard Endpoint (`/patient/query-test`)
-```
-Audio Upload:        0.2s
-Transcription:       1.5s
-Snowflake Query:     1.0s
-Classification:      0.3s
-LLM Narration:       1.2s
-Total:               4.2s ⏱️
-```
-
-### Optimized Endpoint (`/patient-fast/query-test`)
-```
-Audio Upload:        0.2s
-Transcription:       1.5s  } Parallel
-Snowflake Query:     0.0s  } (cached)
-Classification:      0.3s
-LLM Narration:       1.0s
-Total:               1.5s ⚡ (2.8x faster!)
-```
-
----
-
-## Usage Examples
-
-### 1. Basic Optimized Query
+## Cache endpoints
 
 ```bash
-# Use /patient-fast/ prefix
-POST /patient-fast/query-test
-{
-  "transcription": "Show me disney memories",
-  "topic": "disney",
-  "patient_id": "patient_123"
-}
-
-# Response includes timing
-⚡ Total time: 1.42s
+GET  /patient-fast/cache/stats                      # entry counts per cache
+POST /patient-fast/cache/clear                      # clear everything
+POST /patient-fast/cache/clear?cache_type=memories  # after uploading new memories
+POST /patient-fast/cache/clear?cache_type=llm       # after changing the classifier prompt
 ```
 
-### 2. With Audio (Parallel Transcription)
+Expired entries are dropped when they are next read. Nothing sweeps them in the
+background, so the caches grow with the number of distinct keys until restart or a
+manual clear. TTL: `CacheManager(ttl_minutes=30)` in `api/cache_manager.py`.
+
+---
+
+## Known gaps
+
+- No load test or benchmark exists. The per-step timings printed in the logs
+  (`⚡ Total time: ...`) are single-request wall-clock times.
+- The caches are per-process and unbounded (see above).
+- `/patient/*` and `/patient-fast/*` duplicate most of their logic.
+
+## How to measure
+
+Measure with real credentials, comparing the two endpoints under the same load
+and with a cold cache for each run:
 
 ```bash
-POST /patient-fast/query
-- audio_file: patient_audio.mp3
-- topic: disney
-- patient_id: patient_123
-
-# Transcription + memory fetch happen in parallel
-⚡ Parallel transcription + fetch: 1.5s
-⚡ Total time: 2.1s
+# e.g. with hey (https://github.com/rakyll/hey); 50 requests, concurrency 5
+hey -n 50 -c 5 -m POST -T application/x-www-form-urlencoded \
+  -d 'transcription=Show+me+disney+memories&topic=disney&patient_id=p1' \
+  http://localhost:8000/patient-fast/query-test
 ```
 
-### 3. Monitor Cache Performance
-
-```bash
-# Check what's cached
-GET /patient-fast/cache/stats
-
-# See cache hits/misses in logs
-✅ Cache HIT: memories for 'disney'   # Fast!
-❌ Cache MISS: memories for 'college' # First request
-💾 Cached 49 memories for 'college'  # Now cached
-```
-
----
-
-## Frontend Integration
-
-### Switch to Fast Endpoints
-
-```javascript
-// Before (slow)
-const response = await fetch('/patient/query-test', {
-  method: 'POST',
-  body: formData
-});
-
-// After (fast)
-const response = await fetch('/patient-fast/query-test', {
-  method: 'POST',
-  body: formData
-});
-```
-
-### Monitor Performance
-
-```javascript
-const startTime = performance.now();
-
-const response = await fetch('/patient-fast/query-test', {...});
-
-const elapsed = performance.now() - startTime;
-console.log(`⚡ Response time: ${elapsed}ms`);
-```
-
----
-
-## When to Clear Cache
-
-### Automatic (No Action Needed)
-- Expires after 30 minutes
-- Auto-cleans expired entries
-
-### Manual Clear
-```bash
-# After uploading new memories to Snowflake
-POST /patient-fast/cache/clear?cache_type=memories
-
-# After changing system prompts
-POST /patient-fast/cache/clear?cache_type=llm
-
-# Full reset
-POST /patient-fast/cache/clear
-```
-
----
-
-## Configuration
-
-### Adjust Cache TTL
-
-```python
-# In cache_manager.py
-cache_manager = CacheManager(ttl_minutes=30)  # Default
-
-# For production (longer cache)
-cache_manager = CacheManager(ttl_minutes=60)
-
-# For development (shorter cache)
-cache_manager = CacheManager(ttl_minutes=5)
-```
-
----
-
-## Additional Optimizations
-
-### 1. **Use Smaller LLM Context**
-```python
-# Before: Send all 50 memories to LLM
-memories_context = format_memories_for_gemini(memories[:50])
-
-# After: Only send top 5 most relevant
-memories_context = format_memories_for_gemini(memories[:5])
-# ⚡ 40% faster LLM calls
-```
-
-### 2. **Reduce top_k for Faster Queries**
-```python
-# Before
-memories = search_memories_by_query(topic, client, top_k=50)
-
-# After (if you don't need that many)
-memories = search_memories_by_query(topic, client, top_k=20)
-# ⚡ 30% faster Snowflake query
-```
-
-### 3. **Batch Requests**
-```javascript
-// If showing multiple topics, batch them
-const responses = await Promise.all([
-  fetch('/patient-fast/query-test?topic=disney'),
-  fetch('/patient-fast/query-test?topic=college'),
-  fetch('/patient-fast/query-test?topic=beach')
-]);
-// All run in parallel
-```
-
----
-
-## Troubleshooting
-
-### Slow First Request
-**Normal!** First request has no cache.
-```
-Request 1: 3s (cache miss)
-Request 2: 1s (cache hit) ✅
-```
-
-### Cache Not Working
-```bash
-# Check stats
-GET /patient-fast/cache/stats
-
-# If all expired, increase TTL
-cache_manager = CacheManager(ttl_minutes=60)
-```
-
-### Still Slow After Optimizations
-1. **Check Snowflake connection**: Network latency?
-2. **Check Gemini API**: API rate limits?
-3. **Monitor logs**: Look for bottlenecks
-
----
-
-## Performance Monitoring
-
-### Built-in Timing
-```python
-⚡ Parallel fetch completed in 0.82s
-⚡ Total time: 1.42s
-```
-
-### Add Custom Metrics
-```python
-import time
-
-start = time.time()
-# ... your code ...
-print(f"⚡ Operation: {time.time() - start:.2f}s")
-```
-
----
-
-## Summary
-
-| Optimization | Speed Improvement |
-|-------------|------------------|
-| Memory Caching | 2-3x faster |
-| Parallel Execution | 1.5-2x faster |
-| Async Operations | 1.2-1.5x faster |
-| Optimized Queries | 1.3x faster |
-| **Combined** | **3-5x faster!** |
-
-**Before:** ~4-5 seconds per request
-**After:** ~1-2 seconds per request
-
-Use `/patient-fast/` endpoints for production! 🚀
+Report p50/p95 latency for both endpoints, with cache hit/miss noted, before
+quoting a speedup.

@@ -124,7 +124,8 @@ async def patient_query_test_optimized(
             unseen_memories = all_memories
 
         # PARALLEL OPTIMIZATION: Run classification and narration generation in parallel
-        async def classify_task():
+        def classify_sync():
+            # Blocking: opens a Snowflake connection and calls Gemini
             with SnowflakeClient() as client:
                 return classify_intent_and_media(transcription, topic, client)
 
@@ -138,9 +139,11 @@ async def patient_query_test_optimized(
                 patient_id
             )
 
-        # Execute classification and narration in parallel
+        # Execute classification and narration in parallel. to_thread must be
+        # handed a plain function - passing a coroutine function returns an
+        # un-awaited coroutine instead of the classifier's result.
         (display_mode, media_info), narration_text = await asyncio.gather(
-            asyncio.to_thread(classify_task),
+            asyncio.to_thread(classify_sync),
             narration_task()
         )
 
@@ -212,9 +215,13 @@ async def patient_query_optimized(
         print(f"📝 Transcription: {transcription}")
         print(f"⚡ Parallel transcription + fetch: {time.time() - start_time:.2f}s")
 
-        # Now classify with transcription
-        with SnowflakeClient() as client:
-            display_mode, media_info = classify_intent_and_media(transcription, topic, client)
+        # Now classify with transcription. Offloaded so the connection setup and
+        # Gemini call do not stall the event loop for other in-flight requests.
+        def classify_sync():
+            with SnowflakeClient() as client:
+                return classify_intent_and_media(transcription, topic, client)
+
+        display_mode, media_info = await asyncio.to_thread(classify_sync)
         print(f"🎯 Display Mode: {display_mode}")
 
         if not all_memories:
