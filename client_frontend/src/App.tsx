@@ -783,7 +783,7 @@ const ImagePlaygroundUI = () => {
     if (topic === 'avery') {
       try {
         console.log('🎬 Calling Avery intro endpoint');
-        const response = await fetch('http://localhost:8000/agent/talk/avery/intro');
+        const response = await fetch('https://forgetmenot-p4pb.onrender.com/agent/talk/avery/intro');
 
         if (response.ok) {
           const data = await response.json();
